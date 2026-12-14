@@ -1,0 +1,1 @@
+"""Offline sample target application for QA demonstrations."""

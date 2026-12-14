@@ -1,0 +1,14 @@
+services:
+  qa-platform:
+    build: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      QA_DATA_DIR: /service/data
+      QA_BROWSER_HEADLESS: "true"
+    volumes:
+      - qa-data:/service/data
+    shm_size: "1gb"
+    restart: unless-stopped
+volumes:
+  qa-data:

@@ -1,0 +1,25 @@
+name: Verify QA Platform
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+jobs:
+  python-and-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Python requirements
+        run: pip install -r requirements.txt
+      - name: Compile all Python modules
+        run: python -m compileall -q app examples tests
+      - name: Validate client JavaScript syntax
+        run: node --check app/static/app.js
+      - name: Unit and API tests
+        run: pytest -q
