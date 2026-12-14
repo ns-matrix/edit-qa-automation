@@ -569,7 +569,7 @@ async def ai_generate(body: AIGenerateIn, request: Request):
     prompt = (
         "Return ONLY a JSON array of up to 12 QA test case objects, each with keys "
         "title, page_url, feature, expected, steps. Every steps array begins with "
-        "{\\"action\\":\\"navigate\\",\\"url\\":page_url}. Additional steps must use only "
+        '{"action":"navigate","url":page_url}. Additional steps must use only '
         "assert_http_status (max integer), assert_text (text string), "
         "assert_locator_visible (selector), assert_metric_numeric (key and min/max). "
         "Never generate click, fill, network calls, source code, or destructive actions. "
