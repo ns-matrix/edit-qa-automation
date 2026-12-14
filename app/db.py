@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
  id TEXT PRIMARY KEY, at TEXT NOT NULL, actor TEXT NOT NULL,
  action TEXT NOT NULL, details_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ai_reports (run_id TEXT PRIMARY KEY REFERENCES runs(id), content_json TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ix_runs_app ON runs(application_id,started_at);
 CREATE INDEX IF NOT EXISTS ix_cases_app ON test_cases(application_id);
 CREATE INDEX IF NOT EXISTS ix_results_run ON case_results(run_id);

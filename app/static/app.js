@@ -419,7 +419,7 @@
     return heading("Unified QA report","This combined report covers outcomes, changes, evidence, possible impact and retest guidance.",
       links)+
       '<div class="card">'+runPicker(runs)+'<p>'+statusRun(run)+' · '+when(run.started_at)+'</p>'+
-      button("Approve baseline","approve-baseline",run.id)+'</div><div class="spacer"></div>'+
+      button("Approve baseline","approve-baseline",run.id)+" "+button("Retest all","retest",run.id)+" "+button("Retest failures","retest-failed",run.id)+" "+button("Generate AI report","ai-report",run.id)+'</div><div class="spacer"></div>'+
       '<div class="grid three">'+stat("Passed",summary.passed||0)+stat("Failed",summary.failed||0)+
       stat("Coverage: approved",data.coverage.approved_cases)+"</div>"+
       section("Evidence and recommended next actions",table(["Scenario","Expected","Actual","Suggested investigation"],results.map(function(r){
@@ -427,7 +427,7 @@
         var fix=actual.error?"Inspect the screenshot and trace, validate selectors, server logs, role and application behavior.":"No repair required";
         return [esc(r.title),esc(r.expected),'<span class="code">'+esc(short(error,140))+'</span>',esc(fix)];
       })))+
-      section("Historical comparison",'<div class="mono-box">'+esc(JSON.stringify(summary.comparison||{},null,2))+'</div>')+
+      (data.ai_analysis?section("AI analysis — review required",'<div class="mono-box">'+esc(data.ai_analysis.text)+'</div>'):"")+section("Historical comparison",'<div class="mono-box">'+esc(JSON.stringify(summary.comparison||{},null,2))+'</div>')+
       '<div class="note">Possible business impact and root-cause hypotheses must be reviewed with the application owner. The report does not present inferences as confirmed defects.</div>';
   }
   async function viewSchedules(){
@@ -475,7 +475,7 @@
     }
     return heading("AI & worker configuration","Private local-model analysis and reviewed draft generation. Only validated deterministic actions are executable.")+
       '<div class="grid two"><div class="card"><h2>Local inference status</h2><p>'+
-      badge(cfg.local_ai_configured?"approved":"draft")+'</p><p>Model: '+esc(cfg.local_ai_model||"Not configured")+'</p>'+
+      badge(cfg.local_ai_configured?"approved":"draft")+" "+button("Test connection","ai-connect")+'</p><p>Model: '+esc(cfg.local_ai_model||"Not configured")+'</p>'+
       '<p>Endpoint is configured exclusively with server environment variables and must be loopback HTTP.</p></div>'+
       '<div class="card"><h2>Playwright workers</h2><p>Two local worker threads; every case uses a separate browser context.</p>'+
       '<p>Chromium and native dependencies must be provisioned during offline installation.</p></div></div><div class="spacer"></div>'+
@@ -537,6 +537,9 @@
       '<div class="note warning">'+esc(error.message)+'</div>'+button("Retry","refresh");}
   }
   async function handleAction(action,id){
+    if(action==="retest"||action==="retest-failed"){var run=await api("/runs/"+id+"/retest?failed_only="+(action==="retest-failed"),"POST");S.runId=run.id;toast("Retest queued");return navigate("results");}
+    if(action==="ai-report"){toast("Generating local AI analysis");await api("/reports/"+id+"/ai","POST");return render();}
+    if(action==="ai-connect"){await api("/ai/connection","POST");toast("Local model connected");return;}
     if(action==="refresh"){return render();}
     if(action==="open-register"){return navigate("register");}
     if(action==="create-case-page"){S.caseId="";return navigate("case-detail");}

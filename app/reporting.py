@@ -32,6 +32,7 @@ def report_data(run_id):
     return {
         "run": {**run, "summary": summary}, "application": app,
         "results": results, "defects": defects,
+        "ai_analysis": db.loads((db.one("SELECT content_json FROM ai_reports WHERE run_id=?", (run_id,)) or {}).get("content_json"), None),
         "coverage": {"defined_cases": all_cases, "approved_cases": approved,
                      "executed_cases": len(results), "not_executed": max(0, approved-len(results))},
         "interpretation": [
@@ -83,6 +84,8 @@ def html_report(data):
                  escape(str(summary.get("comparison", {}))) + "</pre><h2>Coverage</h2><pre>" +
                  escape(str(data["coverage"])) + "</pre><h2>Interpretation rules</h2>")
     parts.extend("<p>" + escape(note) + "</p>" for note in data["interpretation"])
+    if data.get("ai_analysis"):
+        parts.append("<h2>AI analysis (unverified recommendations)</h2><pre>" + escape(data["ai_analysis"]["text"]) + "</pre>")
     parts.append("</body></html>")
     return "\n".join(parts)
 
@@ -113,6 +116,12 @@ def excel_report(data):
     for change in run["summary"].get("comparison", {}).get("changed_metrics", []):
         changes.append([change.get(k, "") for k in
                         ("case_id", "metric", "previous", "current", "classification")])
+    if data.get("ai_analysis"):
+        ai = workbook.create_sheet("AI Analysis")
+        ai.append(["AI analysis (unverified recommendations)"])
+        for line in data["ai_analysis"]["text"].splitlines():
+            ai.append([line])
+            ai.cell(ai.max_row, 1).data_type = "s"
     for tab in workbook:
         tab.freeze_panes = "A2"
         for cell in tab[1]:
@@ -161,5 +170,9 @@ def pdf_report(data):
     comparison = data["run"]["summary"].get("comparison", {})
     flow.append(Paragraph(escape(str(comparison)[:1800]), normal))
     flow.append(Paragraph("Value changes require review before being classified as defects.", normal))
+    if data.get("ai_analysis"):
+        flow.append(Paragraph("AI analysis (unverified recommendations)", styles["Heading2"]))
+        for line in data["ai_analysis"]["text"].splitlines():
+            flow.append(Paragraph(escape(line), normal))
     doc.build(flow)
     return out.getvalue()
