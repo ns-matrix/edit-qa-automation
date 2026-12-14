@@ -32,3 +32,15 @@ def test_case_templates():
     assert len(cases) == 3
     assert cases[0]["steps"][0]["action"] == "navigate"
     assert cases[2]["steps"][1]["selector"] == "#filter"
+
+
+def test_numeric_metric_validation():
+    root = "http://127.0.0.1:8010/"
+    engine.validate_steps([{"action": "navigate", "url": root},
+        {"action": "assert_metric_numeric", "key": "orders", "min": 0, "max": 100}], root)
+    try:
+        engine.validate_steps([{"action": "assert_metric_numeric", "key": "orders"}], root)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Numeric metric must have limits")

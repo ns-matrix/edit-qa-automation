@@ -21,7 +21,8 @@ EVIDENCE.mkdir(parents=True, exist_ok=True)
 VALID_ACTIONS = {
     "navigate", "assert_title_contains", "assert_text",
     "assert_locator_visible", "assert_url_contains", "assert_value",
-    "fill", "click", "assert_attribute", "assert_http_status"
+    "fill", "click", "assert_attribute", "assert_http_status",
+    "assert_metric_numeric"
 }
 SKIP_ROUTES = ("logout", "signout", "delete", "remove", "destroy", "unsubscribe")
 
@@ -44,6 +45,15 @@ def normalized(url, root):
         return url
     except ValueError:
         return None
+
+
+def block_external(route, root):
+    """Fail closed on requests outside the registered origin."""
+    target, base = urlparse(route.request.url), urlparse(root)
+    if (target.scheme, target.netloc) == (base.scheme, base.netloc):
+        route.continue_()
+    else:
+        route.abort()
 
 
 def _browser():
@@ -97,7 +107,9 @@ def discover(discovery_id, role="anonymous"):
                     raise ValueError("Role state file not found: " + role)
                 context_args["storage_state"] = str(state)
             context = browser.new_context(**context_args)
+            context.route("**/*", lambda route: block_external(route, root))
             page = context.new_page()
+            db.execute("UPDATE discoveries SET status='running' WHERE id=?", (discovery_id,))
             while queue and len(output) < MAX_PAGES:
                 url, depth = queue.popleft()
                 if url in visited or depth > MAX_DEPTH:
@@ -211,6 +223,17 @@ def validate_steps(steps, app_root):
             selector = step.get("selector", "")
             if not isinstance(selector, str) or not 1 <= len(selector) <= 250:
                 raise ValueError("Selector required, maximum 250 characters")
+        if step["action"] == "assert_metric_numeric":
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,90}", str(step.get("key", ""))):
+                raise ValueError("Metric key must be a safe data-qa-value identifier")
+            if not any(k in step for k in ("target", "min", "max")):
+                raise ValueError("Numeric metric requires target, min or max")
+            for key in ("target", "min", "max", "tolerance"):
+                if key in step:
+                    try:
+                        float(step[key])
+                    except (ValueError, TypeError):
+                        raise ValueError("Metric limits must be numeric")
         if step["action"] in ("fill", "click") and step.get("allow_destructive"):
             raise ValueError("Destructive actions are not supported")
 
@@ -253,6 +276,19 @@ def run_case(page, case, app_root, capture_dir):
         elif action == "click":
             page.locator(step["selector"]).first.click(timeout=8000)
             outputs.append({"action": action, "clicked": True})
+        elif action == "assert_metric_numeric":
+            selector = '[data-qa-value="' + step["key"] + '"]'
+            raw = page.locator(selector).first.inner_text(timeout=5000).strip()
+            numeric = re.search(r"-?[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?", raw)
+            assert numeric, "Metric is not numeric: " + step["key"]
+            actual = float(numeric.group(0).replace(",", ""))
+            if "min" in step:
+                assert actual >= float(step["min"]), "Metric below approved minimum"
+            if "max" in step:
+                assert actual <= float(step["max"]), "Metric above approved maximum"
+            if "target" in step:
+                assert abs(actual - float(step["target"])) <= float(step.get("tolerance", 0)), "Metric outside tolerance"
+            outputs.append({"action": action, "key": step["key"], "actual": actual})
         elif action == "assert_value":
             actual = page.locator(step["selector"]).first.input_value(timeout=5000)
             assert actual == str(step.get("value", "")), "Input value mismatch"
@@ -314,8 +350,9 @@ def sync_defects(run, results):
         if row["status"] == "failed":
             detail = db.loads(row["actual_json"], {})
             if record:
-                db.execute("UPDATE defects SET state='reopened',last_seen=?,run_id=?,details_json=? WHERE id=?",
-                           (db.now(), run["id"], db.dumps(detail), record["id"]))
+                new_state = "reopened" if record["state"] == "fixed" else record["state"]
+                db.execute("UPDATE defects SET state=?,last_seen=?,run_id=?,details_json=? WHERE id=?",
+                           (new_state, db.now(), run["id"], db.dumps(detail), record["id"]))
             else:
                 db.insert("defects", {
                     "id": db.ident(), "application_id": run["application_id"], "fingerprint": fingerprint,
@@ -341,6 +378,7 @@ def execute_run(run_id, selected_case_ids=None):
         db.execute("UPDATE runs SET status='failed',finished_at=?,error=? WHERE id=?",
                    (db.now(), "No approved test cases in selected scope", run_id))
         return
+    db.execute("UPDATE runs SET status='running' WHERE id=?", (run_id,))
     out_dir = EVIDENCE / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
     results = []
@@ -352,6 +390,7 @@ def execute_run(run_id, selected_case_ids=None):
             for index, case in enumerate(cases):
                 started = time.monotonic()
                 context = browser.new_context(service_workers="block", viewport={"width": 1366, "height": 900})
+                context.route("**/*", lambda route: block_external(route, root))
                 context.tracing.start(screenshots=True, snapshots=True, sources=False)
                 page = context.new_page()
                 console_errors, network_errors = [], []
@@ -390,9 +429,15 @@ def execute_run(run_id, selected_case_ids=None):
         current = db.one("SELECT * FROM runs WHERE id=?", (run_id,))
         previous = _previous_run(app["id"], run["started_at"], run_id)
         comparison = compare_runs(current, previous)
+        approved_baseline = db.one(
+            "SELECT * FROM runs WHERE application_id=? AND id<>? "
+            "AND baseline_id=id AND status='completed' ORDER BY started_at DESC LIMIT 1",
+            (app["id"], run_id)
+        )
+        baseline_comparison = compare_runs(current, approved_baseline)
         passed = sum(x["status"] == "passed" for x in results)
         summary = {"total": len(results), "passed": passed, "failed": len(results) - passed,
-                   "comparison": comparison}
+                   "comparison": comparison, "approved_baseline_comparison": baseline_comparison}
         db.execute("UPDATE runs SET status='completed',finished_at=?,summary_json=? WHERE id=?",
                    (db.now(), db.dumps(summary), run_id))
         sync_defects(run, results)
