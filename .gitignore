@@ -1,0 +1,12 @@
+__pycache__/
+.pytest_cache/
+*.py[cod]
+.env
+data/
+evidence/
+*.sqlite*
+.venv/
+node_modules/
+playwright-report/
+test-results/
+*.zip
