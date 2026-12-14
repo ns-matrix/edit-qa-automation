@@ -243,7 +243,7 @@
       '<p>Feature: '+esc(c.feature)+'</p><p>'+badge(c.status)+'</p>'+
       '<p class="code">'+esc(c.page_url)+'</p></div>'+
       buildForm("edit-case",'<label>Validated action steps (JSON)</label>'+textarea("steps",JSON.stringify(c.steps,null,2),12)+
-      '<p class="help">Supported: navigate, assert_http_status, assert_text, assert_title_contains, assert_url_contains, assert_locator_visible, assert_value, assert_attribute, fill, click.</p>',
+      '<p class="help">Supported: navigate, assert_http_status, assert_text, assert_title_contains, assert_url_contains, assert_locator_visible, assert_value, assert_attribute, assert_metric_numeric, fill, click.</p>',
       "Save changes")+'</div>';
   }
   async function viewExecution(){
@@ -303,32 +303,52 @@
     if(!runs.length)return heading("Regression comparison","Compare current results to the previous recorded build.")+empty("At least one execution is required.");
     var run=latestRun(runs);if(!run){run=runs[0];S.runId=run.id;}
     var c=(run.summary||{}).comparison||{};
-    var transitions=c.cases||[];
-    var changed=c.changed_metrics||[];
-    return heading("Regression comparison","Distinguish newly failing, fixed, persistent and changed-value behavior.")+
-      '<div class="card">'+runPicker(runs)+'<p class="help">Compared against: '+esc(c.previous_run_id||"No previous execution")+'</p></div>'+
+    var transitions=c.cases||[],changed=c.changed_metrics||[];
+    var baseline=(run.summary||{}).approved_baseline_comparison||{};
+    return heading("Regression comparison","Separate new failures, fixes, approved baseline drift, visual differences and numerical changes.")+
+      '<div class="card">'+runPicker(runs)+'<p class="help">Previous run: '+esc(c.previous_run_id||"None")+
+      ' · Approved baseline: '+esc(baseline.previous_run_id||"None")+'</p></div>'+
       section("Assertion transitions",table(["Case ID","Previous","Current","Classification"],transitions.map(function(t){
         return ['<span class="code">'+esc(short(t.case_id,15))+'</span>',badge(t.from),badge(t.to),badge(t.change)];
       })))+section("Recorded value changes",table(["Metric","Previous","Current","Review"],changed.map(function(x){
         return [esc(x.metric),esc(x.previous),esc(x.current),badge("investigating")];
-      })))+'<div class="note">A numerical difference is not automatically a regression. Apply explicit business thresholds or assertions before treating it as a defect.</div>';
+      })))+section("Performance differences",table(["Case ID","Previous","Current","Delta"],(c.duration_changes||[]).map(function(x){
+        return [esc(short(x.case_id,15)),esc(x.previous_ms)+" ms",esc(x.current_ms)+" ms",esc(x.delta_pct)+"% · "+esc(x.classification)];
+      })))+section("Visual changes requiring review",table(["Case ID","Pixel change","Classification"],(c.visual_changes||[]).map(function(x){
+        return [esc(short(x.case_id,15)),esc((x.changed_fraction*100).toFixed(2))+"%",badge("investigating")];
+      })))+'<div class="note">Value, timing and image differences are informational until approved assertions or policies classify them as defects.</div>';
   }
   async function viewVisual(){
     if(!S.appId)return needApp();
     var runs=await api("/runs?application_id="+encodeURIComponent(S.appId));
-    if(!runs.length)return heading("Visual comparison","Open screenshots captured from each executed case.")+empty("Run a test to capture visual evidence.");
+    if(!runs.length)return heading("Visual comparison","Compare captured screenshots with the preceding run.")+empty("Run a test to capture visual evidence.");
     var run=latestRun(runs);if(!run){run=runs[0];S.runId=run.id;}
     var results=await api("/runs/"+encodeURIComponent(run.id)+"/results");
-    var cards=results.filter(function(x){return x.evidence.screenshot;}).slice(0,30).map(function(r){
+    var comp=(run.summary||{}).comparison||{};
+    var oldResults=comp.previous_run_id?await api("/runs/"+encodeURIComponent(comp.previous_run_id)+"/results"):[];
+    var oldByCase={};oldResults.forEach(function(r){oldByCase[r.case_id]=r;});
+    var diffByCase={};(comp.visual_changes||[]).forEach(function(d){diffByCase[d.case_id]=d;});
+    var cards=results.filter(function(r){return r.evidence.screenshot;}).slice(0,40).map(function(r){
       var url="/api/evidence/"+encodeURIComponent(run.id)+"/"+encodeURIComponent(r.evidence.screenshot);
-      return '<div class="card"><h3>'+esc(r.title)+'</h3><a target="_blank" rel="noopener" href="'+url+
-      '"><img loading="lazy" style="width:100%;border:1px solid #3b5067;border-radius:7px" src="'+url+
-      '" alt="Screenshot of '+attr(r.title)+'"></a><p>'+badge(r.status)+'</p></div>';
+      var old=oldByCase[r.case_id];
+      var oldUrl=old&&old.evidence.screenshot?
+        "/api/evidence/"+encodeURIComponent(comp.previous_run_id)+"/"+encodeURIComponent(old.evidence.screenshot):null;
+      var diff=diffByCase[r.case_id];
+      var label=diff?("<strong>"+esc((diff.changed_fraction*100).toFixed(2))+
+          "% pixels changed</strong> · review"):("No material visual difference recorded");
+      return '<div class="card"><h3>'+esc(r.title)+'</h3>'+
+        '<div class="grid two"><div><p>Current build</p><a target="_blank" rel="noopener" href="'+url+
+        '"><img loading="lazy" style="width:100%;border:1px solid #3b5067;border-radius:7px" src="'+url+
+        '" alt="Current screenshot"></a></div>'+
+        (oldUrl?'<div><p>Previous build</p><a target="_blank" rel="noopener" href="'+oldUrl+
+        '"><img loading="lazy" style="width:100%;border:1px solid #3b5067;border-radius:7px" src="'+oldUrl+
+        '" alt="Previous screenshot"></a></div>':'<div><p>No matching previous screenshot</p></div>')+
+        '</div><p>'+label+'</p></div>';
     });
-    return heading("Visual comparison","Review per-case screenshots; this release does not claim automatic pixel-level visual diffs.")+
+    return heading("Visual comparison","Side-by-side screenshots with basic pixel-change detection. Differences are review items, not automatic failures.")+
       '<div class="card">'+runPicker(runs)+'</div><div class="spacer"></div>'+
-      (cards.length?'<div class="grid two">'+cards.join("")+'</div>':empty("No screenshots saved for this build."))+
-      '<div class="note warning">Screenshots are historical evidence. Automatic visual similarity thresholds and approved screenshot baselines are not yet implemented.</div>';
+      (cards.length?'<div style="display:grid;gap:16px">'+cards.join("")+'</div>':empty("No screenshots saved for this build."))+
+      '<div class="note warning">Changes above 1% are flagged for review. Dynamic text, animations, rendering differences or layout shifts may be legitimate. Approved image masks and configurable thresholds are not implemented.</div>';
   }
   async function viewDefects(){
     if(!S.appId)return needApp();

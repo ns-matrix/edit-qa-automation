@@ -150,7 +150,7 @@ Tests cover local auth, application creation, draft generation/approval, report 
 
 ## Known gaps before enterprise production
 
-- Automated pixel-accurate image diffing and visual-threshold baselines (the Visual Comparison page currently provides screenshot review).
+- Configurable visual thresholds, masks and approved screenshot baselines (the current comparator flags >1% raw pixel change for **review**, without automatically failing a case).
 - Full authenticated **workflow** discovery beyond link crawling; role sessions require explicitly supplied local storage state.
 - Stronger runtime isolation, OS process limits, browser sandbox policy, secret vault and production-grade credential rotation.
 - Dedicated PostgreSQL/Redis/queue topology, multi-worker distribution and enterprise SSO.

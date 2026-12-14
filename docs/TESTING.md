@@ -17,7 +17,7 @@ Run `pytest -q`, then launch the sample target with `python -m examples.demo_sit
 - Disconnect external networking and repeat against the local target.
 
 ## Notes
-Automated regression only claims observed deterministic checks. A changed number without an approved assertion is not automatically a defect. A screenshot without pixel diff is evidence for manual visual review, not a visual similarity pass.
+Automated regression only claims observed deterministic checks. A changed number without an approved assertion is not automatically a defect. Basic pixel diff percentages flag possible changes for review but do not fail the case; no visual similarity pass is claimed without an approved visual policy.
 
 ## Diagnostics
 - Missing browser binary: run `python -m playwright install chromium` before disconnecting, or set `PLAYWRIGHT_BROWSERS_PATH` to the transferred cache.
