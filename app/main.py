@@ -82,6 +82,17 @@ class DiscoveryIn(BaseModel):
     role: str = "anonymous"
 
 
+class GenerateIn(BaseModel):
+    page_urls: list[str] | None = None
+    features: list[str] | None = None
+
+
+class AIGenerateIn(BaseModel):
+    application_id: str
+    discovery_id: str
+    focus: str = ""
+
+
 class CaseIn(BaseModel):
     application_id: str
     page_url: str
@@ -224,10 +235,11 @@ def create_discovery(body: DiscoveryIn, request: Request):
 
 
 @app.post("/api/discoveries/{discovery_id}/generate")
-def generate(discovery_id: str, request: Request):
+def generate(discovery_id: str, request: Request, body: GenerateIn | None = None):
     actor = who(request, "analyst")
+    body = body or GenerateIn()
     try:
-        created = engine.generate_cases(discovery_id)
+        created = engine.generate_cases(discovery_id, body.page_urls, body.features)
     except ValueError as exc:
         raise HTTPException(409, str(exc))
     db.audit(actor, "cases.generated", {"discovery_id": discovery_id, "count": len(created)})
@@ -525,6 +537,97 @@ async def ai_suggest(body: AIIn, request: Request):
     db.audit(actor, "ai.suggested", {"application_id": body.application_id})
     return {"suggestion": suggestion, "executable": False,
             "note": "Review suggestions; execution uses the validated action DSL only"}
+
+
+@app.post("/api/ai/generate")
+async def ai_generate(body: AIGenerateIn, request: Request):
+    """The local model proposes *draft* assertion-only cases; no arbitrary code or mutation steps."""
+    actor = who(request, "analyst")
+    application = has_app(body.application_id)
+    discovery = fail_if_missing(db.one(
+        "SELECT * FROM discoveries WHERE id=? AND application_id=?",
+        (body.discovery_id, body.application_id)), "Discovery")
+    if discovery["status"] != "completed":
+        raise HTTPException(409, "Discovery must complete before AI case generation")
+    url = os.environ.get("QA_LOCAL_LLM_URL", "").strip()
+    model = os.environ.get("QA_LOCAL_LLM_MODEL", "").strip()
+    if not url or not model:
+        raise HTTPException(503, "Local model is not configured")
+    parsed = urlparse(url)
+    if parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise HTTPException(400, "Model endpoint must use loopback HTTP")
+    pages = db.loads(discovery["pages_json"], [])
+    pages = [p for p in pages if not p.get("discovery_error")][:12]
+    allowed_pages = {p["url"] for p in pages}
+    if not allowed_pages:
+        raise HTTPException(409, "No reachable pages in discovery")
+    metadata = [{"url": p["url"], "headings": p.get("headings", [])[:6],
+                 "controls": [{"id": c.get("id"), "testid": c.get("testid"), "tag": c.get("tag")}
+                              for c in p.get("controls", [])[:15]],
+                 "metrics": [x.get("key") for x in p.get("metrics", [])[:10]]}
+                for p in pages]
+    prompt = (
+        "Return ONLY a JSON array of up to 12 QA test case objects, each with keys "
+        "title, page_url, feature, expected, steps. Every steps array begins with "
+        "{\\"action\\":\\"navigate\\",\\"url\\":page_url}. Additional steps must use only "
+        "assert_http_status (max integer), assert_text (text string), "
+        "assert_locator_visible (selector), assert_metric_numeric (key and min/max). "
+        "Never generate click, fill, network calls, source code, or destructive actions. "
+        "Use only the exact URLs and identified selectors supplied. "
+        "Application: " + application["name"][:120] + ". Focus: " + body.focus[:400] +
+        ". Discovered metadata: " + db.dumps(metadata)[:10000]
+    )
+    try:
+        async with httpx.AsyncClient(timeout=65, trust_env=False) as client:
+            response = await client.post(url.rstrip("/") + "/v1/chat/completions",
+                json={"model": model, "temperature": 0.1, "max_tokens": 1600,
+                      "messages": [{"role": "user", "content": prompt}]})
+            response.raise_for_status()
+            raw = response.json()["choices"][0]["message"]["content"].strip()
+        if raw.startswith(chr(96) * 3):
+            raw = raw.split("\n", 1)[-1].rsplit(chr(96) * 3, 1)[0].strip()
+        candidates = db.loads(raw)
+        if not isinstance(candidates, list):
+            raise ValueError("Model did not return a JSON list")
+    except (httpx.HTTPError, KeyError, ValueError, IndexError) as exc:
+        raise HTTPException(502, "Local AI output invalid: " + str(exc)[:240])
+    allowed_actions = {"navigate", "assert_http_status", "assert_text",
+                       "assert_locator_visible", "assert_metric_numeric"}
+    created, rejected = [], 0
+    for candidate in candidates[:20]:
+        try:
+            if not isinstance(candidate, dict):
+                raise ValueError("Expected case object")
+            page_url = candidate.get("page_url")
+            steps = candidate.get("steps")
+            if page_url not in allowed_pages or not isinstance(steps, list) or not steps:
+                raise ValueError("Invalid or undiscovered page")
+            if steps[0] != {"action": "navigate", "url": page_url}:
+                raise ValueError("First action must navigate to discovered page")
+            if not all(isinstance(x, dict) and x.get("action") in allowed_actions for x in steps):
+                raise ValueError("Unsafe action")
+            engine.validate_steps(steps, application["base_url"])
+            title = str(candidate.get("title", ""))[:180].strip()
+            if not title:
+                raise ValueError("Missing title")
+            if db.one("SELECT id FROM test_cases WHERE application_id=? AND page_url=? AND title=?",
+                      (body.application_id, page_url, title)):
+                continue
+            cid = db.ident()
+            db.insert("test_cases", {
+                "id": cid, "application_id": body.application_id, "discovery_id": body.discovery_id,
+                "page_url": page_url, "title": title,
+                "feature": str(candidate.get("feature", "AI proposal"))[:100],
+                "steps_json": db.dumps(steps),
+                "expected": str(candidate.get("expected", "Assertions pass"))[:400],
+                "status": "draft", "created_at": db.now()
+            })
+            created.append(cid)
+        except (ValueError, AttributeError, TypeError):
+            rejected += 1
+    db.audit(actor, "ai.cases.generated", {"created": len(created), "rejected": rejected})
+    return {"created_count": len(created), "rejected_count": rejected,
+            "case_ids": created, "status": "draft", "approved": False}
 
 
 @app.get("/api/reports/{run_id}")

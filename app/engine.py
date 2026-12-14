@@ -184,15 +184,19 @@ def case_templates(page):
     return cases
 
 
-def generate_cases(discovery_id):
+def generate_cases(discovery_id, selected_urls=None, selected_features=None):
     discovery = db.one("SELECT * FROM discoveries WHERE id=?", (discovery_id,))
     if not discovery or discovery["status"] != "completed":
         raise ValueError("A completed discovery is required")
     created = []
+    selected_urls = set(selected_urls) if selected_urls is not None else None
+    selected_features = set(selected_features) if selected_features is not None else None
     for page in db.loads(discovery["pages_json"], []):
-        if page.get("discovery_error"):
+        if page.get("discovery_error") or (selected_urls is not None and page.get("url") not in selected_urls):
             continue
         for case in case_templates(page):
+            if selected_features is not None and case["feature"] not in selected_features:
+                continue
             exists = db.one(
                 "SELECT id FROM test_cases WHERE application_id=? AND page_url=? AND title=?",
                 (discovery["application_id"], case["page_url"], case["title"])
