@@ -313,12 +313,30 @@ def _previous_run(application_id, started_at, exclude_id):
     )
 
 
+def screenshot_difference(old_path, new_path):
+    """Fraction of changed pixels; review-only, not an assertion failure."""
+    try:
+        from PIL import Image, ImageChops
+        with Image.open(old_path) as old_src, Image.open(new_path) as new_src:
+            old, new = old_src.convert("RGB"), new_src.convert("RGB")
+            if old.size != new.size:
+                return {"changed_fraction": 1.0, "size_changed": True}
+            gray = ImageChops.difference(old, new).convert("L")
+            gray = gray.point(lambda pixel: 255 if pixel > 20 else 0)
+            hist = gray.histogram()
+            total = max(1, old.width * old.height)
+            changed = sum(hist[1:]) / total
+            return {"changed_fraction": round(changed, 5), "size_changed": False}
+    except Exception:
+        return None
+
+
 def compare_runs(current, previous):
     if not previous:
-        return {"previous_run_id": None, "cases": [], "changed_metrics": [], "message": "First execution; no previous run"}
+        return {"previous_run_id": None, "cases": [], "changed_metrics": [], "duration_changes": [], "visual_changes": [], "message": "First execution; no previous run"}
     old = {r["case_id"]: r for r in db.many("SELECT * FROM case_results WHERE run_id=?", (previous["id"],))}
     new = db.many("SELECT * FROM case_results WHERE run_id=?", (current["id"],))
-    transitions, changed = [], []
+    transitions, changed, durations, visuals = [], [], [], []
     for row in new:
         before = old.get(row["case_id"])
         previous_status = before["status"] if before else "not_run"
@@ -332,13 +350,33 @@ def compare_runs(current, previous):
                             "to": row["status"], "change": transition})
         prior_metrics = db.loads(before["actual_json"], {}).get("metrics", {}) if before else {}
         latest_metrics = db.loads(row["actual_json"], {}).get("metrics", {})
+        if before and before["duration_ms"] > 0:
+            delta = row["duration_ms"] - before["duration_ms"]
+            percent = round(delta * 100 / before["duration_ms"], 1)
+            if abs(percent) >= 20 and abs(delta) >= 100:
+                durations.append({"case_id": row["case_id"], "previous_ms": before["duration_ms"],
+                                  "current_ms": row["duration_ms"], "delta_pct": percent,
+                                  "classification": "slower" if delta > 0 else "faster"})
+        if before:
+            old_evidence = db.loads(before["evidence_json"], {})
+            new_evidence = db.loads(row["evidence_json"], {})
+            old_screen, new_screen = old_evidence.get("screenshot"), new_evidence.get("screenshot")
+            if old_screen and new_screen:
+                previous_path = EVIDENCE / previous["id"] / old_screen
+                current_path = EVIDENCE / current["id"] / new_screen
+                if previous_path.is_file() and current_path.is_file():
+                    difference = screenshot_difference(previous_path, current_path)
+                    if difference and difference["changed_fraction"] > 0.01:
+                        visuals.append({"case_id": row["case_id"], **difference,
+                                        "classification": "visual_change_requires_review"})
         for key in sorted(set(prior_metrics) & set(latest_metrics)):
             if prior_metrics[key] != latest_metrics[key]:
                 changed.append({"case_id": row["case_id"], "metric": key,
                                 "previous": prior_metrics[key], "current": latest_metrics[key],
                                 "classification": "changed_value_requires_review"})
     return {"previous_run_id": previous["id"], "cases": transitions, "changed_metrics": changed,
-            "message": "Value changes are informational unless a deterministic assertion fails"}
+            "duration_changes": durations, "visual_changes": visuals,
+            "message": "Visual, performance and value differences require review; only explicit assertions fail cases"}
 
 
 def sync_defects(run, results):
