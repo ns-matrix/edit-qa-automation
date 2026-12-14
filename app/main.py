@@ -1,0 +1,568 @@
+"""Offline FastAPI API for the QA platform. Defaults to loopback binding."""
+import asyncio
+import ipaddress
+import os
+import re
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from threading import Event, Thread
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import db, engine, reporting, security
+
+
+def fail_if_missing(record, kind="Resource"):
+    if not record:
+        raise HTTPException(404, kind + " not found")
+    return record
+
+
+def has_app(app_id):
+    return fail_if_missing(db.one("SELECT * FROM applications WHERE id=?", (app_id,)), "Application")
+
+
+def who(request, role="viewer"):
+    return security.require(request, role)["username"]
+
+
+def json_rows(table, app_id=None):
+    if app_id:
+        return db.many("SELECT * FROM " + table + " WHERE application_id=?", (app_id,))
+    return db.many("SELECT * FROM " + table)
+
+
+STOP = Event()
+
+
+def scheduler_loop():
+    while not STOP.wait(30):
+        try:
+            engine.due_schedules()
+        except Exception as exc:
+            print("scheduler error: " + str(exc)[:200])
+
+
+@asynccontextmanager
+async def lifespan(app):
+    db.initialize()
+    security.bootstrap()
+    STOP.clear()
+    scheduler = Thread(target=scheduler_loop, daemon=True, name="qa-scheduler")
+    scheduler.start()
+    yield
+    STOP.set()
+
+
+app = FastAPI(title="Edit QA Automation", version="0.1.0", lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+STATIC = Path(__file__).resolve().parent / "static"
+app.mount("/assets", StaticFiles(directory=str(STATIC)), name="assets")
+
+
+class LoginIn(BaseModel):
+    username: str
+    password: str
+
+
+class ApplicationIn(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    base_url: str
+    description: str = ""
+
+
+class DiscoveryIn(BaseModel):
+    application_id: str
+    role: str = "anonymous"
+
+
+class CaseIn(BaseModel):
+    application_id: str
+    page_url: str
+    title: str = Field(min_length=1, max_length=200)
+    feature: str = "Custom"
+    steps: list[dict]
+    expected: str = "Assertions pass"
+
+
+class CaseUpdate(BaseModel):
+    status: str | None = None
+    steps: list[dict] | None = None
+
+
+class RunIn(BaseModel):
+    application_id: str
+    build_label: str = Field(min_length=1, max_length=100)
+    case_ids: list[str] | None = None
+
+
+class DefectUpdate(BaseModel):
+    state: str
+
+
+class EnvIn(BaseModel):
+    application_id: str
+    name: str
+    base_url: str
+
+
+class TestDataIn(BaseModel):
+    application_id: str
+    name: str
+    content: dict
+
+
+class ScheduleIn(BaseModel):
+    application_id: str
+    name: str
+    interval_minutes: int = Field(ge=5, le=525600)
+    build_prefix: str = "scheduled"
+
+
+class UserIn(BaseModel):
+    username: str
+    password: str = Field(min_length=12)
+    role: str = "viewer"
+
+
+class AIIn(BaseModel):
+    application_id: str
+    context: str = ""
+
+
+@app.get("/", response_class=HTMLResponse)
+def homepage():
+    return (STATIC / "index.html").read_text(encoding="utf-8")
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "mode": "offline", "version": app.version}
+
+
+@app.post("/api/login")
+def login(body: LoginIn, response: Response):
+    token, user = security.authenticate(body.username, body.password)
+    response.set_cookie("qa_session", token, httponly=True, samesite="strict",
+                        secure=os.environ.get("QA_COOKIE_SECURE", "false").lower() == "true",
+                        max_age=36000, path="/")
+    return user
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response):
+    who(request)
+    security.logout(request)
+    response.delete_cookie("qa_session", path="/")
+    return {"ok": True}
+
+
+@app.get("/api/session")
+def session(request: Request):
+    user = security.current_user(request)
+    return {k: user[k] for k in ("id", "username", "role")}
+
+
+@app.get("/api/overview")
+def overview(request: Request):
+    who(request)
+    tables = ("applications", "discoveries", "test_cases", "runs", "defects", "schedules")
+    counts = {table: db.one("SELECT COUNT(*) AS n FROM " + table)["n"] for table in tables}
+    counts["failed_cases"] = db.one("SELECT COUNT(*) AS n FROM case_results WHERE status='failed'")["n"]
+    return {"counts": counts, "recent_runs": db.many(
+        "SELECT r.*,a.name AS application_name FROM runs r JOIN applications a "
+        "ON a.id=r.application_id ORDER BY r.started_at DESC LIMIT 8"
+    )}
+
+
+@app.get("/api/applications")
+def applications(request: Request):
+    who(request)
+    return db.many("SELECT * FROM applications ORDER BY created_at DESC")
+
+
+@app.post("/api/applications")
+def create_app(body: ApplicationIn, request: Request):
+    actor = who(request, "analyst")
+    try:
+        url = engine.validate_url(body.base_url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    item = db.insert("applications", {
+        "id": db.ident(), "name": body.name, "base_url": url,
+        "description": body.description, "created_at": db.now()
+    })
+    db.audit(actor, "application.created", {"id": item["id"]})
+    return item
+
+
+@app.get("/api/discoveries")
+def discoveries(request: Request, application_id: str | None = None):
+    who(request)
+    return json_rows("discoveries", application_id)
+
+
+@app.post("/api/discoveries")
+def create_discovery(body: DiscoveryIn, request: Request):
+    actor = who(request, "analyst")
+    has_app(body.application_id)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", body.role):
+        raise HTTPException(400, "Invalid role name")
+    item = db.insert("discoveries", {
+        "id": db.ident(), "application_id": body.application_id,
+        "status": "queued", "started_at": db.now(), "pages_json": "[]"
+    })
+    engine.schedule_scan(item["id"], body.role)
+    db.audit(actor, "discovery.queued", {"id": item["id"], "role": body.role})
+    return item
+
+
+@app.post("/api/discoveries/{discovery_id}/generate")
+def generate(discovery_id: str, request: Request):
+    actor = who(request, "analyst")
+    try:
+        created = engine.generate_cases(discovery_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    db.audit(actor, "cases.generated", {"discovery_id": discovery_id, "count": len(created)})
+    return {"created_count": len(created), "case_ids": created}
+
+
+@app.get("/api/cases")
+def cases(request: Request, application_id: str | None = None):
+    who(request)
+    rows = json_rows("test_cases", application_id)
+    for item in rows:
+        item["steps"] = db.loads(item.pop("steps_json"), [])
+    return rows
+
+
+@app.post("/api/cases")
+def create_case(body: CaseIn, request: Request):
+    actor = who(request, "analyst")
+    app_record = has_app(body.application_id)
+    if engine.normalized(body.page_url, app_record["base_url"]) is None:
+        raise HTTPException(400, "Page must be within application origin")
+    try:
+        engine.validate_steps(body.steps, app_record["base_url"])
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    item = db.insert("test_cases", {
+        "id": db.ident(), "application_id": body.application_id,
+        "discovery_id": None, "page_url": body.page_url,
+        "title": body.title, "feature": body.feature, "steps_json": db.dumps(body.steps),
+        "expected": body.expected, "status": "draft", "created_at": db.now()
+    })
+    db.audit(actor, "case.created", {"id": item["id"]})
+    return item
+
+
+@app.patch("/api/cases/{case_id}")
+def patch_case(case_id: str, body: CaseUpdate, request: Request):
+    actor = who(request, "operator")
+    case = fail_if_missing(db.one("SELECT * FROM test_cases WHERE id=?", (case_id,)), "Case")
+    if body.status is not None:
+        if body.status not in ("draft", "approved", "rejected"):
+            raise HTTPException(400, "Invalid approval status")
+        db.execute("UPDATE test_cases SET status=? WHERE id=?", (body.status, case_id))
+    if body.steps is not None:
+        app_record = has_app(case["application_id"])
+        try:
+            engine.validate_steps(body.steps, app_record["base_url"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        db.execute("UPDATE test_cases SET steps_json=?,status='draft' WHERE id=?",
+                   (db.dumps(body.steps), case_id))
+    db.audit(actor, "case.updated", {"case_id": case_id})
+    return db.one("SELECT * FROM test_cases WHERE id=?", (case_id,))
+
+
+@app.get("/api/runs")
+def runs(request: Request, application_id: str | None = None):
+    who(request)
+    rows = json_rows("runs", application_id)
+    rows.sort(key=lambda x: x["started_at"], reverse=True)
+    for item in rows:
+        item["summary"] = db.loads(item.pop("summary_json"), {})
+    return rows
+
+
+@app.post("/api/runs")
+def create_run(body: RunIn, request: Request):
+    actor = who(request, "operator")
+    has_app(body.application_id)
+    if body.case_ids is not None:
+        if not body.case_ids:
+            raise HTTPException(400, "Select at least one test")
+        for cid in body.case_ids:
+            case = db.one("SELECT id FROM test_cases WHERE id=? AND application_id=? AND status='approved'",
+                          (cid, body.application_id))
+            if not case:
+                raise HTTPException(400, "Cases must be approved and belong to application: " + cid)
+    item = db.insert("runs", {
+        "id": db.ident(), "application_id": body.application_id,
+        "build_label": body.build_label,
+        "scope": "selected" if body.case_ids else "approved",
+        "status": "queued", "started_at": db.now(), "summary_json": "{}"
+    })
+    engine.schedule_run(item["id"], body.case_ids)
+    db.audit(actor, "run.queued", {"id": item["id"], "build": body.build_label})
+    return item
+
+
+@app.get("/api/runs/{run_id}")
+def run_details(run_id: str, request: Request):
+    who(request)
+    item = fail_if_missing(db.one("SELECT * FROM runs WHERE id=?", (run_id,)), "Run")
+    item["summary"] = db.loads(item.pop("summary_json"), {})
+    return item
+
+
+@app.get("/api/runs/{run_id}/results")
+def run_results(run_id: str, request: Request):
+    who(request)
+    fail_if_missing(db.one("SELECT id FROM runs WHERE id=?", (run_id,)), "Run")
+    rows = db.many(
+        "SELECT r.*,t.title,t.page_url,t.expected,t.feature FROM case_results r "
+        "JOIN test_cases t ON t.id=r.case_id WHERE run_id=?", (run_id,)
+    )
+    for item in rows:
+        item["actual"] = db.loads(item.pop("actual_json"), {})
+        item["evidence"] = db.loads(item.pop("evidence_json"), {})
+    return rows
+
+
+@app.post("/api/runs/{run_id}/baseline")
+def approve_baseline(run_id: str, request: Request):
+    actor = who(request, "operator")
+    run = fail_if_missing(db.one("SELECT * FROM runs WHERE id=?", (run_id,)), "Run")
+    if run["status"] != "completed":
+        raise HTTPException(409, "Only completed runs can become baselines")
+    db.execute("UPDATE runs SET baseline_id=? WHERE id=?", (run_id, run_id))
+    db.audit(actor, "baseline.approved", {"run_id": run_id})
+    return {"baseline_id": run_id}
+
+
+@app.get("/api/coverage")
+def coverage(request: Request, application_id: str):
+    who(request)
+    has_app(application_id)
+    latest = db.one("SELECT * FROM discoveries WHERE application_id=? AND status='completed' "
+                    "ORDER BY started_at DESC LIMIT 1", (application_id,))
+    discovered = db.loads(latest["pages_json"], []) if latest else []
+    cases = db.many("SELECT page_url,status,id FROM test_cases WHERE application_id=?", (application_id,))
+    per_page = []
+    for page in discovered:
+        page_cases = [c for c in cases if c["page_url"] == page["url"]]
+        per_page.append({
+            "url": page["url"], "title": page.get("title"),
+            "cases": len(page_cases),
+            "approved": sum(c["status"] == "approved" for c in page_cases),
+            "gap": not page_cases, "blocked": bool(page.get("discovery_error"))
+        })
+    return {"discovered_pages": len(discovered), "cases": len(cases),
+            "approved": sum(c["status"] == "approved" for c in cases), "pages": per_page}
+
+
+@app.get("/api/defects")
+def defects(request: Request, application_id: str | None = None):
+    who(request)
+    rows = json_rows("defects", application_id)
+    for item in rows:
+        item["details"] = db.loads(item.pop("details_json"), {})
+    return rows
+
+
+@app.patch("/api/defects/{defect_id}")
+def update_defect(defect_id: str, body: DefectUpdate, request: Request):
+    actor = who(request, "operator")
+    fail_if_missing(db.one("SELECT id FROM defects WHERE id=?", (defect_id,)), "Defect")
+    if body.state not in ("open", "investigating", "fixed", "reopened", "accepted"):
+        raise HTTPException(400, "Invalid defect state")
+    db.execute("UPDATE defects SET state=? WHERE id=?", (body.state, defect_id))
+    db.audit(actor, "defect.updated", {"id": defect_id, "state": body.state})
+    return {"state": body.state}
+
+
+@app.get("/api/environments")
+def environments(request: Request, application_id: str | None = None):
+    who(request)
+    return json_rows("environments", application_id)
+
+
+@app.post("/api/environments")
+def create_environment(body: EnvIn, request: Request):
+    who(request, "analyst")
+    has_app(body.application_id)
+    try:
+        url = engine.validate_url(body.base_url)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return db.insert("environments", {
+        "id": db.ident(), "application_id": body.application_id,
+        "name": body.name[:100], "base_url": url
+    })
+
+
+@app.get("/api/test-data")
+def test_data(request: Request, application_id: str | None = None):
+    who(request)
+    rows = json_rows("test_data", application_id)
+    for item in rows:
+        item["content"] = db.loads(item.pop("content_json"), {})
+    return rows
+
+
+@app.post("/api/test-data")
+def create_test_data(body: TestDataIn, request: Request):
+    who(request, "analyst")
+    has_app(body.application_id)
+    return db.insert("test_data", {
+        "id": db.ident(), "application_id": body.application_id,
+        "name": body.name[:100], "content_json": db.dumps(body.content)
+    })
+
+
+@app.get("/api/schedules")
+def schedules(request: Request, application_id: str | None = None):
+    who(request)
+    return json_rows("schedules", application_id)
+
+
+@app.post("/api/schedules")
+def create_schedule(body: ScheduleIn, request: Request):
+    actor = who(request, "operator")
+    has_app(body.application_id)
+    next_at = (datetime.now(timezone.utc) + timedelta(minutes=body.interval_minutes)).isoformat(timespec="seconds")
+    item = db.insert("schedules", {
+        "id": db.ident(), "application_id": body.application_id,
+        "name": body.name[:100], "interval_minutes": body.interval_minutes,
+        "build_prefix": body.build_prefix[:80], "enabled": 1, "next_at": next_at
+    })
+    db.audit(actor, "schedule.created", {"id": item["id"]})
+    return item
+
+
+@app.patch("/api/schedules/{schedule_id}/toggle")
+def toggle_schedule(schedule_id: str, request: Request):
+    who(request, "operator")
+    record = fail_if_missing(db.one("SELECT * FROM schedules WHERE id=?", (schedule_id,)), "Schedule")
+    enabled = 0 if record["enabled"] else 1
+    db.execute("UPDATE schedules SET enabled=? WHERE id=?", (enabled, schedule_id))
+    return {"enabled": bool(enabled)}
+
+
+@app.get("/api/audit")
+def audits(request: Request):
+    who(request, "admin")
+    return db.many("SELECT * FROM audit_logs ORDER BY at DESC LIMIT 250")
+
+
+@app.get("/api/users")
+def users(request: Request):
+    who(request, "admin")
+    return db.many("SELECT id,username,role,created_at FROM users")
+
+
+@app.post("/api/users")
+def create_user(body: UserIn, request: Request):
+    actor = who(request, "admin")
+    if body.role not in security.ROLES:
+        raise HTTPException(400, "Invalid role")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,40}", body.username):
+        raise HTTPException(400, "Invalid username")
+    try:
+        item = db.insert("users", {
+            "id": db.ident(), "username": body.username,
+            "password_hash": security.password_hash(body.password),
+            "role": body.role, "created_at": db.now()
+        })
+    except Exception as exc:
+        raise HTTPException(409, "Username may already exist")
+    db.audit(actor, "user.created", {"username": body.username, "role": body.role})
+    return {k: item[k] for k in ("id", "username", "role")}
+
+
+@app.get("/api/settings")
+def settings(request: Request):
+    who(request)
+    return {"air_gapped": True, "outbound_telemetry": False, "local_ai_configured":
+            bool(os.environ.get("QA_LOCAL_LLM_URL")), "local_ai_model":
+            os.environ.get("QA_LOCAL_LLM_MODEL", ""), "max_pages": engine.MAX_PAGES,
+            "max_depth": engine.MAX_DEPTH,
+            "data_dir": str(db.DATA_DIR), "evidence_dir": str(engine.EVIDENCE)}
+
+
+@app.post("/api/ai/suggest")
+async def ai_suggest(body: AIIn, request: Request):
+    actor = who(request, "analyst")
+    app_record = has_app(body.application_id)
+    url = os.environ.get("QA_LOCAL_LLM_URL", "").strip()
+    model = os.environ.get("QA_LOCAL_LLM_MODEL", "").strip()
+    if not url or not model:
+        raise HTTPException(503, "Configure QA_LOCAL_LLM_URL and QA_LOCAL_LLM_MODEL for local suggestions")
+    parsed = urlparse(url)
+    if parsed.scheme != "http" or parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise HTTPException(400, "Local AI URL must be loopback HTTP")
+    prompt = ("Suggest concise functional QA coverage ideas as plain prose, not executable code. "
+              "Do not include secrets. Application: " + app_record["name"][:120] +
+              ". Analyst context: " + body.context[:1000])
+    try:
+        async with httpx.AsyncClient(timeout=45, trust_env=False) as client:
+            response = await client.post(url.rstrip("/") + "/v1/chat/completions",
+                json={"model": model, "temperature": 0.2, "max_tokens": 500,
+                      "messages": [{"role": "user", "content": prompt}]})
+            response.raise_for_status()
+            suggestion = response.json()["choices"][0]["message"]["content"][:4000]
+    except Exception as exc:
+        raise HTTPException(502, "Local inference unavailable: " + str(exc)[:220])
+    db.audit(actor, "ai.suggested", {"application_id": body.application_id})
+    return {"suggestion": suggestion, "executable": False,
+            "note": "Review suggestions; execution uses the validated action DSL only"}
+
+
+@app.get("/api/reports/{run_id}")
+def report(run_id: str, request: Request):
+    who(request)
+    return fail_if_missing(reporting.report_data(run_id), "Report")
+
+
+@app.get("/api/reports/{run_id}/export/{format}")
+def export_report(run_id: str, format: str, request: Request):
+    who(request)
+    data = fail_if_missing(reporting.report_data(run_id), "Report")
+    if format == "html":
+        return HTMLResponse(reporting.html_report(data),
+                            headers={"Content-Disposition": "attachment; filename=qa-report.html"})
+    if format == "xlsx":
+        output, media = reporting.excel_report(data), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    elif format == "pdf":
+        output, media = reporting.pdf_report(data), "application/pdf"
+    else:
+        raise HTTPException(404, "Supported formats: html, xlsx, pdf")
+    return Response(content=output, media_type=media,
+                    headers={"Content-Disposition": "attachment; filename=qa-report." + format})
+
+
+@app.get("/api/evidence/{run_id}/{filename}")
+def evidence(run_id: str, filename: str, request: Request):
+    who(request)
+    fail_if_missing(db.one("SELECT id FROM runs WHERE id=?", (run_id,)), "Run")
+    if not re.fullmatch(r"[a-f0-9-]{36}\.(png|zip)", filename):
+        raise HTTPException(400, "Invalid evidence filename")
+    path = engine.EVIDENCE / run_id / filename
+    if not path.is_file():
+        raise HTTPException(404, "Evidence not found")
+    return FileResponse(str(path))
+
+
+@app.exception_handler(Exception)
+async def unexpected_error(request: Request, exc: Exception):
+    # Avoid exposing stack traces, server paths and credentials through the API.
+    return JSONResponse({"detail": "Internal server error"}, status_code=500)
