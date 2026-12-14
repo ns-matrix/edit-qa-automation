@@ -200,15 +200,32 @@
     if(!S.appId)return needApp();
     var rows=await api("/discoveries?application_id="+encodeURIComponent(S.appId));
     var completed=rows.filter(function(r){return r.status==="completed";});
+    completed.sort(function(a,b){return b.started_at.localeCompare(a.started_at);});
+    if(!completed.length)return heading("Generate test cases","Select a discovered scope and build deterministic scenarios.")+
+      empty("Complete an application discovery first.");
+    if(!completed.some(function(r){return r.id===S.discoveryId;}))S.discoveryId=completed[0].id;
+    var selected=completed.find(function(r){return r.id===S.discoveryId;});
+    var pages=JSON.parse(selected.pages_json||"[]").filter(function(p){return !p.discovery_error;});
     var options=completed.map(function(r){return {id:r.id,name:when(r.started_at)+" · "+JSON.parse(r.pages_json||"[]").length+" pages"};});
-    return heading("Generate test cases","Create reproducible navigation, HTTP, content and control-visibility tests from discovered components.")+
-      (completed.length?buildForm("generation",'<label>Completed discovery</label><select name="discovery_id" required>'+
-      pick(options,S.discoveryId||completed[completed.length-1].id,"Select discovery")+'</select>'+
-      '<div class="note">All generated tests start in Draft. Review and approve before execution. Generation is idempotent for identical titles and paths.</div>',
-      "Generate draft cases"):empty("Complete a discovery first."))+
-      section("Methodology",'<div class="grid three"><div class="card"><h3>Navigation</h3><p>HTTP status checks after navigating to each discovered page.</p></div>'+
-      '<div class="card"><h3>Content</h3><p>Assert discovered heading text is present on the target page.</p></div>'+
-      '<div class="card"><h3>Components</h3><p>Assert selected form inputs remain visible using stable selectors.</p></div></div>');
+    var pageChoices=pages.map(function(p){
+      return '<li><label><input type="checkbox" name="page" checked value="'+attr(p.url)+'"> '+
+        esc(p.title||"Page")+' <span class="code">'+esc(short(p.url,75))+'</span></label></li>';
+    }).join("");
+    var features=["Navigation and availability","Content verification","Form accessibility"];
+    return heading("Generate test cases","Choose the complete application or specific discovered pages and features before drafting cases.")+
+      buildForm("generation",'<label>Completed discovery</label><select id="generation-discovery-picker" name="discovery_id" required>'+
+      pick(options,S.discoveryId,"Select discovery")+'</select>'+
+      '<label>Scope mode</label><select name="mode"><option value="all">Complete discovered application</option>'+
+      '<option value="selected">Selected pages and features</option></select>'+
+      '<div class="form-grid"><div><h3>Pages</h3><ul class="list">'+pageChoices+'</ul></div>'+
+      '<div><h3>Test features</h3><ul class="list">'+features.map(function(f){
+        return '<li><label><input type="checkbox" name="feature" value="'+attr(f)+'" checked> '+esc(f)+'</label></li>';
+      }).join("")+'</ul></div></div>'+
+      '<div class="note">Draft-only generation. Every step is a reviewed, deterministic assertion; no form submissions are generated automatically.</div>',
+      "Generate selected cases")+
+      section("Generated scenario classes",'<div class="grid three"><div class="card"><h3>Navigation</h3><p>HTTP response verification at discovered routes.</p></div>'+
+      '<div class="card"><h3>Content</h3><p>Discovered heading visibility checks.</p></div>'+
+      '<div class="card"><h3>Components</h3><p>Form input visibility with stable selectors.</p></div></div>');
   }
   async function viewCases(){
     if(!S.appId)return needApp();
@@ -450,17 +467,28 @@
   }
   async function viewAI(){
     var cfg=await api("/settings");
-    return heading("AI & worker configuration","Private model suggestions are optional. Playwright executes only validated deterministic test actions.")+
+    var discovery=null;
+    if(S.appId){
+      var scans=await api("/discoveries?application_id="+encodeURIComponent(S.appId));
+      scans.sort(function(a,b){return b.started_at.localeCompare(a.started_at);});
+      discovery=scans.find(function(r){return r.status==="completed";});
+    }
+    return heading("AI & worker configuration","Private local-model analysis and reviewed draft generation. Only validated deterministic actions are executable.")+
       '<div class="grid two"><div class="card"><h2>Local inference status</h2><p>'+
       badge(cfg.local_ai_configured?"approved":"draft")+'</p><p>Model: '+esc(cfg.local_ai_model||"Not configured")+'</p>'+
-      '<p>Endpoint is configured exclusively with server environment variables. The endpoint must resolve to loopback HTTP.</p></div>'+
-      '<div class="card"><h2>Playwright workers</h2><p>Two local worker threads; each run uses browser contexts isolated by case.</p>'+
-      '<p>Ensure Chromium is provisioned using the offline browser installer.</p></div></div><div class="spacer"></div>'+
-      (S.appId?buildForm("ai",'<label>Analysis prompt</label>'+textarea("context",
-      "Suggest additional coverage for input validation, navigation, account states and regression risk.",6)+
-      '<p class="help">Suggestions are review-only. They never execute or automatically approve actions.</p>',
-      "Request local suggestions"):"")+
-      '<div class="card" id="ai-result"><h2>Suggestions</h2><p>Configure QA_LOCAL_LLM_URL and QA_LOCAL_LLM_MODEL to use your local inference server.</p></div>';
+      '<p>Endpoint is configured exclusively with server environment variables and must be loopback HTTP.</p></div>'+
+      '<div class="card"><h2>Playwright workers</h2><p>Two local worker threads; every case uses a separate browser context.</p>'+
+      '<p>Chromium and native dependencies must be provisioned during offline installation.</p></div></div><div class="spacer"></div>'+
+      (S.appId?'<div class="grid two">'+
+       buildForm("ai",'<label>Coverage analysis prompt</label>'+textarea("context",
+        "Identify additional accessibility, field validation and authorization scenarios.",6)+
+        '<p class="help">Plain-language proposals; never executed automatically.</p>',"Request local suggestions")+
+       (discovery?buildForm("ai-generate",'<label>Focus for proposed test cases</label>'+
+        textarea("focus","Analyze regression risk and generate additional assert-only cases.",6)+
+        '<p class="help">Uses the latest completed discovery. Candidates are validated against known page URLs and the assertion-only DSL. All accepted cases remain Draft.</p>',
+        "Generate AI draft cases"):empty("Complete discovery to enable local AI draft generation."))+
+       '</div>':empty("Register an application before requesting local analysis."))+
+      '<div class="spacer"></div><div class="card" id="ai-result"><h2>Suggestions</h2><p>Set QA_LOCAL_LLM_URL and QA_LOCAL_LLM_MODEL on your offline server.</p></div>';
   }
   async function viewAudit(){
     var rows;
@@ -544,7 +572,10 @@
       S.discoveryId=discovery.id;toast("Discovery queued");return render();
     }
     if(type==="generation"){
-      var generated=await api("/discoveries/"+obj.discovery_id+"/generate","POST");
+      var selectedPages=Array.from(form.querySelectorAll('input[name="page"]:checked')).map(function(x){return x.value;});
+      var selectedFeatures=Array.from(form.querySelectorAll('input[name="feature"]:checked')).map(function(x){return x.value;});
+      var filter=obj.mode==="selected"?{page_urls:selectedPages,features:selectedFeatures}:{};
+      var generated=await api("/discoveries/"+obj.discovery_id+"/generate","POST",filter);
       toast(generated.created_count+" new draft cases");return navigate("cases");
     }
     if(type==="create-case"){
@@ -583,6 +614,15 @@
     if(type==="user"){
       await api("/users","POST",obj);toast("Local user created");return render();
     }
+    if(type==="ai-generate"){
+      var scans=await api("/discoveries?application_id="+encodeURIComponent(S.appId));
+      scans.sort(function(a,b){return b.started_at.localeCompare(a.started_at);});
+      var completed=scans.find(function(r){return r.status==="completed";});
+      if(!completed)throw new Error("A completed discovery is required");
+      var proposals=await api("/ai/generate","POST",{application_id:S.appId,discovery_id:completed.id,focus:obj.focus});
+      toast(proposals.created_count+" AI draft cases created; "+proposals.rejected_count+" rejected");
+      return navigate("cases");
+    }
     if(type==="ai"){
       var suggestion=await api("/ai/suggest","POST",{application_id:S.appId,context:obj.context});
       $("#ai-result").innerHTML="<h2>Local AI suggestions (review only)</h2><div class='mono-box'>"+
@@ -620,6 +660,7 @@
   });
   document.addEventListener("change",function(event){
     if(event.target.id==="run-picker"){S.runId=event.target.value;render();}
+    if(event.target.id==="generation-discovery-picker"){S.discoveryId=event.target.value;render();}
   });
   async function initialize(){
     S.page=(window.location.hash||"#overview").slice(1);

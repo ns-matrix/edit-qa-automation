@@ -46,7 +46,7 @@ The demo runs at **http://127.0.0.1:8010**. In the dashboard:
 2. **Application Discovery** → select `anonymous` → start scan.
 3. **Application Map** → confirm `/`, `/orders`, `/customers`, and `/form` were found.
 4. **Test Case Generation** → generate draft scenarios.
-5. **Test Case Repository** → inspect and approve scenarios.
+5. **Test Case Repository** → inspect and approve scenarios. The generation screen also supports selected pages and feature classes.
 6. **Live Test Execution** → enter a build label and select approved cases.
 7. **Execution Results** → inspect screenshots, console events, trace archives and outcomes.
 8. **Regression Comparison** → rerun after modifying the demo application; compare previous/current values and case transitions.
@@ -114,7 +114,7 @@ export QA_LOCAL_LLM_URL=http://127.0.0.1:8081
 export QA_LOCAL_LLM_MODEL=your-local-model-name
 ```
 
-The AI & Worker Configuration page requests *plain-language coverage suggestions*. The server permits only **loopback HTTP** for model inference. AI text is never executed as code and does not bypass test approvals. Deterministic draft generation works **without** an LLM.
+The AI & Worker Configuration page requests *plain-language coverage suggestions*. The server permits only **loopback HTTP** for model inference. AI text is never executed as code and does not bypass test approvals. Deterministic draft generation works **without** an LLM. The optional **AI Generate Draft Cases** action in the AI & Worker Configuration page proposes cases from a completed discovery; the API rejects unsupported actions and unknown pages, and all accepted cases remain **Draft** until approved.
 
 ## Air-gap deployment
 
